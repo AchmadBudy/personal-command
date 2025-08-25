@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ====== OPTIONS ======
+WITH_PGSQL=false
+WITH_REDIS_SERVER=false
+for arg in "$@"; do
+  case "$arg" in
+    --pgsql) WITH_PGSQL=true ;;
+    --redis-server) WITH_REDIS_SERVER=true ;;
+    *) echo "Unknown option: $arg"; exit 1 ;;
+  esac
+done
+
+# ====== PRECHECKS ======
+if [[ $EUID -ne 0 ]]; then
+  echo "Jalankan dengan sudo/root: sudo $0 $*"
+  exit 1
+fi
+
+echo "==> Update & tools dasar"
+apt update -y
+apt install -y software-properties-common ca-certificates lsb-release apt-transport-https curl
+
+# ====== ADD PPA ONDREJ (PHP) ======
+if ! grep -Rq "^deb .*ondrej/php" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
+  echo "==> Tambah PPA: ondrej/php"
+  add-apt-repository -y ppa:ondrej/php
+else
+  echo "==> PPA ondrej/php sudah ada, skip"
+fi
+apt update -y
+
+# ====== PACKAGE LIST ======
+PHP_PKGS=(
+  php8.4 php8.4-cli php8.4-fpm
+  php8.4-common php8.4-mbstring php8.4-xml php8.4-curl php8.4-bcmath
+  php8.4-mysql php8.4-sqlite3
+  php8.4-zip php8.4-gd php8.4-intl php8.4-redis
+)
+
+if [[ "$WITH_PGSQL" == true ]]; then
+  PHP_PKGS+=( php8.4-pgsql )
+fi
+
+echo "==> Install PHP 8.4 & ekstensi Laravel"
+DEBIAN_FRONTEND=noninteractive apt install -y "${PHP_PKGS[@]}"
+
+if [[ "$WITH_REDIS_SERVER" == true ]]; then
+  echo "==> Install redis-server"
+  apt install -y redis-server
+  systemctl enable --now redis-server || true
+fi
+
+# ====== SET DEFAULT PHP (CLI) KE 8.4 ======
+if command -v update-alternatives >/dev/null 2>&1; then
+  if update-alternatives --list php >/dev/null 2>&1; then
+    echo "==> Set default 'php' ke 8.4"
+    update-alternatives --set php /usr/bin/php8.4 || true
+  else
+    echo "==> Daftarin alternatif 'php' 8.4"
+    update-alternatives --install /usr/bin/php php /usr/bin/php8.4 84
+    update-alternatives --set php /usr/bin/php8.4
+  fi
+fi
+
+# ====== KONFIGURASI php.ini (CLI & FPM) ======
+# Helper ganti value (buat baris baru kalau belum ada)
+set_ini() {
+  local file="$1" key="$2" value="$3"
+  if grep -qE "^[; ]*${key} *=.*" "$file"; then
+    sed -i "s|^[; ]*${key} *=.*|${key} = ${value}|g" "$file"
+  else
+    echo "${key} = ${value}" >> "$file"
+  fi
+}
+
+configure_php_ini() {
+  local f="$1"
+  echo "==> Konfigurasi $f"
+  set_ini "$f" "date.timezone" "Asia/Jakarta"
+  set_ini "$f" "memory_limit" "512M"
+  set_ini "$f" "post_max_size" "64M"
+  set_ini "$f" "upload_max_filesize" "64M"
+  set_ini "$f" "max_execution_time" "120"
+  # Opcache (umum untuk produksi)
+  set_ini "$f" "opcache.enable" "1"
+  set_ini "$f" "opcache.validate_timestamps" "1"
+  set_ini "$f" "opcache.max_accelerated_files" "10000"
+  set_ini "$f" "opcache.memory_consumption" "128"
+  set_ini "$f" "opcache.interned_strings_buffer" "16"
+}
+
+PHP_CLI_INI="/etc/php/8.4/cli/php.ini"
+PHP_FPM_INI="/etc/php/8.4/fpm/php.ini"
+[[ -f "$PHP_CLI_INI" ]] && configure_php_ini "$PHP_CLI_INI"
+[[ -f "$PHP_FPM_INI" ]] && configure_php_ini "$PHP_FPM_INI"
+
+# ====== RESTART SERVICES ======
+if systemctl list-units --type=service | grep -q php8.4-fpm.service; then
+  echo "==> Restart php8.4-fpm"
+  systemctl enable --now php8.4-fpm
+  systemctl restart php8.4-fpm
+fi
+
+if systemctl is-active --quiet nginx; then
+  echo "==> Restart nginx"
+  systemctl restart nginx || true
+fi
+
+if systemctl is-active --quiet apache2; then
+  echo "==> Restart apache2"
+  systemctl restart apache2 || true
+fi
+
+# ====== RINGKASAN ======
+echo
+echo "======================="
+echo " PHP $(php -r 'echo PHP_VERSION;') terinstall."
+echo " Ekstensi penting Laravel:"
+php -m | grep -E "mbstring|xml|curl|bcmath|mysql|pgsql|sqlite3|zip|gd|intl|redis" || true
+echo "======================="
+echo
+echo "Tips Nginx (fastcgi_pass):"
+echo "  fastcgi_pass unix:/run/php/php8.4-fpm.sock;"
+echo
+echo "Selesai. Siap pakai untuk Laravel 🚀"
